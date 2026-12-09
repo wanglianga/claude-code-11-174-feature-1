@@ -4,4 +4,6 @@ services:
     build: .
     ports:
       - "8000:8000"
+    environment:
+      LAB_LOG: "1"
     restart: unless-stopped

@@ -1,64 +1,46 @@
 
 const el=id=>document.getElementById(id);
-el('app').innerHTML=`<h1>研究工作台</h1><label>项目 <select id=project><option>研究甲</option><option>研究乙</option><option>研究甲（仅查看）</option></select></label>
- <label>参与者 <select id=person><option>R17</option><option>R28</option></select></label>
- <p id=session></p><p id=consent></p>
- <button id=open>打开导出窗</button><button id=revoke>撤回 R17 导出许可</button>
- <section id=panel hidden><button id=make>下载笔记</button><button id=prepare>重新准备当前文件</button>
- <button id=close>关闭导出窗</button></section>
- <output id=result></output>`;
-let withdrawn=false,version=0,blobUrl=null;
-const extant=new Set();
-const person=()=>el('person').value;
-const roles={'研究甲':'alpha','研究乙':'beta','研究甲（仅查看）':'alpha-reader'};
-const matches=id=>id==='R17'?el('project').value!=='研究乙':el('project').value==='研究乙';
-const allowed=id=>(id!=='R17'||!withdrawn)&&el('project').value!=='研究甲（仅查看）';
-async function login(){
- const response=await fetch('/sample-session',{method:'POST',headers:{'Content-Type':'application/json'},
-     body:JSON.stringify({role:roles[el('project').value]})});
- if(!response.ok)throw Error('无法建立样例会话');
- await response.json();
- el('project').dataset.session=el('project').value;
+el('app').innerHTML=`<h1>访谈原型与回放</h1><p id=order></p><button id=accessory>配件</button><button id=back>返回目录</button>
+ <button id=model>选择 M17</button><button id=evening>改为晚间</button><button id=leave>退出采集</button>
+ <section id=prototype aria-label=原型画面></section>
+ <button id=fresh>回放本轮</button><button id=old>加载旧会次</button>
+ <input id=step type=number aria-label=动作><button id=jump>跳转</button><p id=scene></p>
+ <button id=replay-write>回放中改为上午</button><p id=replay-count></p><output id=output></output><ol id=journal></ol>
+ <label>主持提示 <input id=hint></label><label>本人解释 <input id=explanation></label>
+ <button id=annotations>记录说明</button><ul id=comments></ul>`;
+let order='上午', model='', current='目录', recording=true, archive=false, actions;
+const snapshots=[];
+function paint(panel=el('prototype'),state={current,model,order}){
+ const title=document.createElement('h2'),content=document.createElement('p');
+ title.textContent=state.current;
+ content.textContent=state.current==='配件'?'配件商品 · 保护套':state.current==='目录'?'产品目录 · M17 可选':'订单 · '+state.model+' · '+state.order;
+ panel.replaceChildren(title,content);
 }
-function drop(url){URL.revokeObjectURL(url);extant.delete(url);}
-function reset(){for(const url of extant)drop(url);blobUrl=null;}
-function show(){
- const id=person();el('session').textContent=matches(id)?id+' · 预约已确认 · 已参加 · 笔记保留':'非本项目';
- el('consent').textContent=matches(id)?(allowed(id)?'导出已许可':
-   withdrawn?'导出许可已撤回':'当前账号无导出权限'):'';
+function record(text){
+ if(!recording)return;
+ snapshots.push({current,model,order});
+ const li=document.createElement('li');li.textContent=text;el('journal').append(li);
 }
-function status(s){el('result').textContent=s;}
-el('open').onclick=()=>{
- const id=person();
- if(!matches(id)){status('非本项目');return;}
- el('panel').hidden=false;status('导出窗已打开');
-};
-function switchContext(){el('panel').hidden=true;version+=1;reset();show();}
-el('project').onchange=async()=>{switchContext();el('open').disabled=true;try{await login();}finally{el('open').disabled=false;}};
-el('person').onchange=switchContext;
-el('close').onclick=()=>{el('panel').hidden=true;status('导出窗已关闭');};
-el('revoke').onclick=async()=>{
- const response=await fetch('/withdraw',{method:'POST'});
- if(!response.ok){status('无权撤回');return;}
- withdrawn=true;version+=1;show();
-};
-async function download(force){
- const id=person();
- if(!matches(id)){status('非本项目');return;}
- if(!allowed(id)){status(el('consent').textContent);return;}
- const epoch=version;status('正在准备 '+id);
- let url=blobUrl;
- if(!url||force){
-   const response=await fetch(id==='R17'?'/notes.txt':'/r28.txt');
-   if(!response.ok){status('服务拒绝导出');return;}
-   const file=await response.blob();
-   
-   if(blobUrl)drop(blobUrl);
-   url=URL.createObjectURL(file);extant.add(url);
-   if(false)blobUrl=url;
+function setPreference(value){order=value;el('order').textContent=order;paint();record('偏好 · '+order);}
+el('order').textContent=order;paint();
+el('accessory').onclick=()=>{current='配件';paint();record('误入配件');};
+el('back').onclick=()=>{current='目录';paint();record('返回目录');};
+el('model').onclick=()=>{if(current==='目录'){model='M17';current='订单';paint();record('选择 · '+model);}};
+el('evening').onclick=()=>setPreference('晚间');
+el('leave').onclick=()=>{record('退出');recording=false;};
+el('annotations').onclick=()=>{
+ if(!recording)return;
+ for(const [field,role] of [['hint','主持'],['explanation','本人']]){
+   const value=el(field).value;if(!value)continue;
+   const li=document.createElement('li');li.textContent=role+' · '+value;el('comments').append(li);
  }
- const a=document.createElement('a');a.href=url;a.download=id+'.txt';a.click();status(id+' 已生成');
- 
-}
-el('make').onclick=()=>download(false);el('prepare').onclick=()=>download(true);
-await login();show();el('project').dataset.ready='yes';
+};
+el('fresh').onclick=()=>{archive=false;el('scene').textContent='本轮会次等待跳转';};
+el('old').onclick=()=>{archive=true;el('scene').textContent='旧会次等待跳转';};
+async function historical(n){actions??=await(await fetch('/session.json')).json();return [actions[n-1].state,0];}
+el('jump').onclick=async()=>{
+ const n=Number(el('step').value);
+ if(!archive){const state=snapshots[n-1];if(state)paint(el('scene'),state);return;}
+ const [state,steps]=await historical(n);el('scene').textContent=n+' | '+state;el('replay-count').textContent=steps;
+};
+el('replay-write').onclick=()=>setPreference('上午');

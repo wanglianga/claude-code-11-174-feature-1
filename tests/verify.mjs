@@ -1,223 +1,331 @@
-// Chromium 实测脚本：研究工作台导出窗修复验证
+// Chromium 实测：访谈工作台 · 只读回放 + 可操作本地原型
 // 运行：node tests/verify.mjs
-// 覆盖：三次正常下载逐次核内容、关窗后占用、补下载实际传输、另一项目导出尝试、
-//       R17 准备期间撤回 + 旧响应到达后再打开和点击、撤回后旧链接失效、
-//       存活下载对象合计字节（峰值 ≤ 650 KiB，撤回后为零）、本机已下载文件不受影响。
+//
+// 口径：
+//   * “实际取得的回放资料” = 页面实际传输的字节，取自 PerformanceResourceTiming
+//     的 transferSize（无则 encodedBodySize）；统计导航文档 + 所有同源资源
+//     （index.html / app.js / sessions.json / replay-index.json）。三次冷开各自新建
+//     browser context（禁用缓存），逐次计量后求和。
+//   * “画面稳定” = 连续两次采样（间隔 350ms）场景文本完全一致且无在途请求。
+//   * “还原时实际应用的动作数” = 从最近检查点逐个 apply 的动作数。
+//
+// 覆盖：
+//   A. 三次冷开长会次，分别跳 142 / 143 / 144，合计取得 ≤ 140 KiB；逐次记录
+//      画面内容、取得字节、应用动作数。
+//   B. 回放中实际点击“改期”按钮 + 返回原型复核：原订单与会次历史保持原样。
+//   C. 实际完成一轮新原型任务（目录→误入配件→返回→M17→上午改晚间→完成→退出），
+//      回放其真实动作，核对退出后无新增。
+//   D. 主持提示 / 本人解释另记，不进入动作日志。
+//   E. 相邻三动作连续复核（142/143/144 同一次会话内），字节不重复累计。
+
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const OUT = path.join(ROOT, 'tests', 'downloads');
-fs.rmSync(OUT, { recursive: true, force: true });
-fs.mkdirSync(OUT, { recursive: true });
+const OUT_DIR = path.join(ROOT, 'tests', 'shots');
+fs.rmSync(OUT_DIR, { recursive: true, force: true });
+fs.mkdirSync(OUT_DIR, { recursive: true });
 
 const require = createRequire(import.meta.url);
 let chromium;
-try { chromium = require('playwright').chromium; }
-catch { chromium = require('/opt/node-22/lib/node_modules/playwright').chromium; }
+try {
+  chromium = require('playwright').chromium;
+} catch {
+  chromium = require('/opt/node-22/lib/node_modules/playwright').chromium;
+}
 
 const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
-const KIB = 1024, NOTE_BYTES = 600 * KIB, PEAK_LIMIT = 650 * KIB;
-const sha256 = b => crypto.createHash('sha256').update(b).digest('hex');
-const ORIG = {
-  'R17': { file: 'notes.txt', sha: sha256(fs.readFileSync(path.join(ROOT, 'dist', 'notes.txt'))) },
-  'R28': { file: 'r28.txt', sha: sha256(fs.readFileSync(path.join(ROOT, 'dist', 'r28.txt'))) },
-};
+const KIB = 1024;
+const LIMIT = 140 * KIB; // 143360 字节
 
-const checks = [];
-let peak = 0;
-function check(name, cond, detail = '') {
-  checks.push({ name, pass: !!cond, detail });
-  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
-}
-async function sample(page, label) {
-  const m = await page.evaluate(async () => {
-    let total = 0; const items = [];
-    for (const [u, size] of window.__live) {
-      let valid = true;
-      try { await fetch(u).then(r => r.arrayBuffer()); } catch { valid = false; }
-      items.push({ url: u, size, valid });
-      if (valid) total += size;
-    }
-    return { total, items };
-  });
-  peak = Math.max(peak, m.total);
-  console.log(`  [存活下载对象] ${label}: ${m.total} 字节 (${(m.total / KIB).toFixed(1)} KiB), 对象数=${m.items.length}`);
-  return m;
+const results = [];
+function check(id, ok, detail) {
+  results.push({ id, ok: !!ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${id} — ${detail}`);
 }
 
-async function main() {
-  // 启动样例环境（与附件一致的 lab.py）
-  const server = spawn(PYTHON, ['lab.py', 'dist'], { cwd: ROOT, env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '0' } });
-  const url = await new Promise((res, rej) => {
-    let buf = '';
-    server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res(buf.slice(0, i).trim()); });
-    server.on('exit', c => rej(new Error('server exited ' + c)));
+async function startServer() {
+  const port = 8000 + Math.floor(Math.random() * 900);
+  const child = spawn(PYTHON, [path.join(ROOT, 'lab.py'), 'dist'], {
+    env: { ...process.env, LAB_PORT: String(port), LAB_HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  console.log('工作台地址:', url);
-
-  const browser = await chromium.launch();
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  await ctx.addInitScript(() => {
-    const live = new Map(); const all = [];
-    const oc = URL.createObjectURL.bind(URL), orv = URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL = b => { const u = oc(b); live.set(u, b.size); all.push(u); return u; };
-    URL.revokeObjectURL = u => { live.delete(u); return orv(u); };
-    window.__live = live; window.__allUrls = all;
-  });
-  const page = await ctx.newPage();
-
-  const fileResponses = [];           // 笔记文件的真实网络响应（实际传输证据）
-  page.on('response', r => {
-    const p = new URL(r.url()).pathname;
-    if (p === '/notes.txt' || p === '/r28.txt') fileResponses.push({ path: p, status: r.status() });
-  });
-  const downloads = [];               // 全部下载事件
-  page.on('download', d => downloads.push(d));
-
-  const statusOf = id => page.locator(id).textContent();
-  const result = () => page.locator('#result').textContent();
-  const panelHidden = () => page.locator('#panel').isHidden();
-  const selectProject = async label => {
-    await page.selectOption('#project', label);
-    await page.waitForFunction(l => document.getElementById('project').dataset.session === l, label);
-  };
-  const fetchStatus = p => page.evaluate(async p => (await fetch(p)).status, p);
-  const savedFiles = [];
-  async function downloadVia(button, tag, person) {
-    const before = fileResponses.length;
-    const [dl] = await Promise.all([page.waitForEvent('download'), page.click(button)]);
-    const file = path.join(OUT, `${tag}.txt`);
-    await dl.saveAs(file);
-    const buf = fs.readFileSync(file);
-    savedFiles.push({ file, sha: sha256(buf) });
-    return { buf, sha: sha256(buf), newResponses: fileResponses.slice(before), want: ORIG[person] };
-  }
-
-  try {
-    await page.goto(url);
-    await page.waitForSelector('#project[data-ready="yes"]');
-
-    // ---------- 阶段 A：研究甲 / R17，首次打开导出窗 → 三次正常下载 ----------
-    console.log('\n== 阶段 A：研究甲 / R17 三次正常下载与关窗 ==');
-    check('A0 初始状态分别显示', (await statusOf('#st-booking')) === '已确认' && (await statusOf('#st-attend')) === '已参加'
-      && (await statusOf('#st-retain')) === '已保留' && (await statusOf('#st-export')) === '已许可',
-      `预约=${await statusOf('#st-booking')} 参加=${await statusOf('#st-attend')} 保留=${await statusOf('#st-retain')} 导出=${await statusOf('#st-export')}`);
-
-    await page.click('#open');
-    check('A1 首次打开导出窗', !(await panelHidden()));
-
-    const d1 = await downloadVia('#make', 'R17-第1次', 'R17');
-    check('A2 第1次下载内容完整', d1.buf.length === NOTE_BYTES && d1.sha === d1.want.sha,
-      `${d1.buf.length} 字节, sha256=${d1.sha.slice(0, 16)}…`);
-    const m1 = await sample(page, '第1次下载后（导出窗开着）');
-    check('A3 窗内占用不超过 650 KiB', m1.total <= PEAK_LIMIT, `${m1.total} 字节`);
-
-    await page.click('#close');
-    const m2 = await sample(page, '关闭导出窗后');
-    check('A4 关窗后占用为零', m2.total === 0, `${m2.total} 字节`);
-    check('A5 关窗后参与者状态仍可查看', (await statusOf('#st-booking')) === '已确认'
-      && (await statusOf('#st-attend')) === '已参加' && (await statusOf('#st-retain')) === '已保留');
-
-    await page.click('#open');
-    const d2 = await downloadVia('#make', 'R17-第2次-补下载', 'R17');
-    check('A6 补下载内容完整', d2.buf.length === NOTE_BYTES && d2.sha === d2.want.sha, `${d2.buf.length} 字节`);
-    check('A7 补下载发生实际传输', d2.newResponses.some(r => r.path === '/notes.txt' && r.status === 200),
-      JSON.stringify(d2.newResponses));
-    await sample(page, '补下载后（导出窗开着）');
-
-    const d3 = await downloadVia('#prepare', 'R17-第3次-重新准备', 'R17');
-    check('A8 第3次（重新准备）内容完整', d3.buf.length === NOTE_BYTES && d3.sha === d3.want.sha, `${d3.buf.length} 字节`);
-    const m3 = await sample(page, '重新准备替换后');
-    check('A9 替换后仍只有一份对象', m3.total === NOTE_BYTES && m3.items.length === 1, `${m3.total} 字节, 对象数=${m3.items.length}`);
-    await page.click('#close');
-    const m4 = await sample(page, '阶段A结束关窗后');
-    check('A10 三次下载后关窗占用为零', m4.total === 0);
-
-    // ---------- 阶段 B：另一项目导出尝试 ----------
-    console.log('\n== 阶段 B：另一项目与仅查看账号 ==');
-    await selectProject('研究乙');
-    check('B1 研究乙下 R17 为非本项目', (await statusOf('#st-export')) === '非本项目');
-    await page.click('#open');
-    check('B2 研究乙下 R17 打不开导出窗', await panelHidden(), `提示=${await result()}`);
-    check('B3 研究乙会话直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    await page.selectOption('#person', 'R28');
-    await page.click('#open');
-    const d4 = await downloadVia('#make', 'R28-研究乙', 'R28');
-    check('B4 研究乙导出 R28 内容完整', d4.buf.length === NOTE_BYTES && d4.sha === d4.want.sha, `${d4.buf.length} 字节`);
-    await page.click('#close');
-
-    await selectProject('研究甲（仅查看）');
-    await page.selectOption('#person', 'R17');
-    check('B5 仅查看账号显示无导出权限', (await statusOf('#st-export')) === '当前账号无导出权限');
-    await page.click('#open');
-    const reqBefore = fileResponses.length, dlBefore = downloads.length;
-    await page.click('#make');
-    check('B6 仅查看账号导出被拦截', (downloads.length === dlBefore) && (fileResponses.length === reqBefore)
-      && (await result()) === '当前账号无导出权限', `提示=${await result()}`);
-    check('B7 仅查看会话直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    // ---------- 阶段 C：R17 准备期间撤回，旧响应到达后再打开和点击 ----------
-    console.log('\n== 阶段 C：准备期间撤回 + 旧响应到达后再打开和点击 ==');
-    await selectProject('研究甲');
-    await page.click('#open');
-    const dlBeforeRace = downloads.length;
-    await Promise.all([
-      page.waitForRequest(r => r.url().endsWith('/notes.txt')), // 请求已在途
-      page.click('#make'),                                      // 开始准备（服务端延迟 0.46s）
-    ]);
-    await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/withdraw') && r.status() === 200),
-      page.click('#revoke'),                                     // 准备期间撤回
-    ]);
-    check('C1 撤回请求已被接受', (await statusOf('#st-export')) === '许可已撤回');
-    await page.waitForFunction(() => document.getElementById('result').textContent.includes('已丢弃')); // 旧响应到达并被处理
-    check('C2 旧响应到达后被丢弃', true, `提示=${await result()}`);
-    check('C3 撤回后未生成新下载', downloads.length === dlBeforeRace, `下载事件数=${downloads.length}`);
-    const m5 = await sample(page, '撤回后');
-    check('C4 撤回后存活对象为零', m5.total === 0, `${m5.total} 字节`);
-
-    await page.click('#close');
-    await page.click('#open');                                   // 关闭后再打开导出窗
-    const reqBefore2 = fileResponses.length;
-    await page.click('#make');
-    await page.click('#prepare');
-    check('C5 再打开后点击不再继续下载', downloads.length === dlBeforeRace && fileResponses.length === reqBefore2
-      && (await result()) === '许可已撤回', `提示=${await result()}`);
-    check('C6 撤回后直连 R17 文件被拒', (await fetchStatus('/notes.txt')) === 403);
-
-    const stale = await page.evaluate(async () => {
-      const bad = [];
-      for (const u of window.__allUrls) { try { await fetch(u); bad.push(u); } catch { } }
-      return { total: window.__allUrls.length, stillValid: bad };
+  const url = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('server start timeout')), 5000);
+    child.stdout.on('data', buf => {
+      const m = String(buf).match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (m) { clearTimeout(timer); resolve(m[0]); }
     });
-    check('C7 历史下载链接全部失效', stale.stillValid.length === 0, `共 ${stale.total} 个历史链接, 仍有效 ${stale.stillValid.length} 个`);
-    check('C8 撤回后预约/参加/保留仍可查看', (await statusOf('#st-booking')) === '已确认'
-      && (await statusOf('#st-attend')) === '已参加' && (await statusOf('#st-retain')) === '已保留');
+    child.stderr.on('data', buf => process.env.LAB_VERBOSE && console.error('[srv]', String(buf)));
+  });
+  return { url, child };
+}
 
-    // ---------- 汇总 ----------
-    console.log('\n== 汇总 ==');
-    check('S1 峰值存活下载对象 ≤ 650 KiB', peak <= PEAK_LIMIT, `峰值 ${peak} 字节 (${(peak / KIB).toFixed(1)} KiB)`);
-    const finalLive = await sample(page, '流程结束');
-    check('S2 撤回后合计字节为零', finalLive.total === 0, `${finalLive.total} 字节`);
-    const intact = savedFiles.every(f => fs.existsSync(f.file) && sha256(fs.readFileSync(f.file)) === f.sha);
-    check('S3 本机已下载文件不受影响', intact, `${savedFiles.length} 个文件哈希复核`);
-    check('S4 全程下载次数符合预期', downloads.length === 4, `R17×3 + R28×1 = ${downloads.length}`);
+// 页面传输字节：导航文档 + 所有同源资源
+async function transferred(page) {
+  return page.evaluate(() => {
+    const nav = performance.getEntriesByType('navigation')[0];
+    const res = performance.getEntriesByType('resource');
+    const size = e => e.transferSize > 0 ? e.transferSize : (e.encodedBodySize || 0);
+    const items = [];
+    let total = 0;
+    if (nav) { const b = size(nav); total += b; items.push({ name: 'index.html', bytes: b }); }
+    for (const e of res) {
+      if (e.name.startsWith(location.origin)) {
+        const b = size(e);
+        total += b;
+        items.push({ name: e.name.slice(location.origin.length) || '/', bytes: b, kind: e.initiatorType });
+      }
+    }
+    return { total, items, resourcesOnly: items.filter(i => i.kind && i.kind !== 'navigation').reduce((a, b) => a + b.bytes, 0) };
+  });
+}
+
+async function sceneText(page, sel) {
+  return (await page.locator(sel).innerText()).replace(/\s+/g, ' ').trim();
+}
+
+// 等待画面稳定：两次采样一致 + 无在途请求
+async function waitStable(page, sel) {
+  let prev = null;
+  for (let i = 0; i < 30; i++) {
+    await page.waitForTimeout(350);
+    const cur = await sceneText(page, sel);
+    const busy = await page.evaluate(() => performance.getEntriesByType('resource')
+      .filter(e => e.responseEnd === 0).length);
+    if (cur === prev && busy === 0) return { text: cur, ticks: i + 1 };
+    prev = cur;
+  }
+  return { text: prev, ticks: 30 };
+}
+
+async function coldOpen(browser, url, session, step) {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  const q = `/?mode=replay&session=${encodeURIComponent(session)}&step=${encodeURIComponent(step)}`;
+  await page.goto(url + q);
+  await page.waitForFunction(() => !!window.workbench, null, { timeout: 10000 });
+  return { ctx, page };
+}
+
+(async () => {
+  const { url, child } = await startServer();
+  const browser = await chromium.launch();
+  try {
+    // ---------------------------------------------------------------- A
+    console.log(`\n== A. 三次冷开长会次：142 / 143 / 144，合计 ≤ 140 KiB ==`);
+    const pts = [142, 143, 144];
+    let budgetSum = 0, resourcesSum = 0;
+    const perPoint = [];
+    for (const n of pts) {
+      const { ctx, page } = await coldOpen(browser, url, 'long-archive', n);
+      const stable = await waitStable(page, '#rp-view');
+      const meta = await page.evaluate(() => ({
+        applied: window.workbench.replay.log().at(-1).applied,
+        checkpoint: window.workbench.replay.log().at(-1).checkpoint,
+        position: window.workbench.replay.position(),
+        state: window.workbench.replay.state(),
+        cum: window.workbench.replay.totalBytes(),
+      }));
+      const tx = await transferred(page);
+      await page.screenshot({ path: path.join(OUT_DIR, `cold-${n}.png`), fullPage: true });
+      budgetSum += tx.total;
+      resourcesSum += tx.resourcesOnly;
+      perPoint.push({ n, text: stable.text, applied: meta.applied, checkpoint: meta.checkpoint,
+        bytes: tx.total, resources: tx.resourcesOnly, items: tx.items, ticks: stable.ticks, state: meta.state });
+      console.log(`  #${n}: 画面「${stable.text}」 应用 ${meta.applied} 动作（检查点 ${meta.checkpoint}）` +
+        ` 取得 ${tx.total} B（其中回放资料 ${tx.resourcesOnly} B），稳定于第 ${stable.ticks} 次采样`);
+      await ctx.close();
+    }
+    check('A1', perPoint[0].state.pref === '上午' && perPoint[0].state.model === 'M17' && perPoint[0].state.view === '目录',
+      `第 142 动作画面 = 目录·M17·上午`);
+    check('A2', perPoint[1].state.pref === '晚间' && perPoint[1].state.view === '订单',
+      `第 143 动作画面 = 订单·M17·晚间`);
+    check('A3', perPoint[2].state.view === '完成' && perPoint[2].state.pref === '晚间',
+      `第 144 动作画面 = 完成·M17·晚间`);
+    check('A4', perPoint[0].applied === 2 && perPoint[1].applied === 3 && perPoint[2].applied === 4,
+      `还原实际应用动作数 = 2 / 3 / 4（自检查点 140）`);
+    check('A5', budgetSum <= LIMIT, `三次冷开合计取得 ${budgetSum} B ≤ ${LIMIT} B（140 KiB）`);
+    check('A6', resourcesSum <= LIMIT, `其中回放资料合计 ${resourcesSum} B ≤ ${LIMIT} B`);
+
+    // ---------------------------------------------------------------- E
+    console.log(`\n== E. 相邻三动作连续复核（同一会话内） ==`);
+    const { ctx: ctxE, page: pageE } = await coldOpen(browser, url, 'long-archive', 142);
+    await waitStable(pageE, '#rp-view');
+    for (const n of [143, 144]) {
+      await pageE.evaluate(n => window.workbench.replay.jump(n), n);
+      await waitStable(pageE, '#rp-view');
+    }
+    const eLog = await pageE.evaluate(() => window.workbench.replay.log());
+    const eCum = await pageE.evaluate(() => window.workbench.replay.totalBytes());
+    check('E1', eLog.map(e => e.applied).join(',') === '2,3,4', `连续复核应用动作数 = ${eLog.map(e => e.applied).join(',')}`);
+    check('E2', eLog.slice(1).every(e => e.bytes === 0), `第 143/144 步不重复取资料（缓存命中，新增 0 B）`);
+    check('E3', eCum <= LIMIT, `同一会话累计取得 ${eCum} B ≤ 140 KiB`);
+    await ctxE.close();
+
+    // ---------------------------------------------------------------- B
+    console.log(`\n== B. 回放中实际点击改期 + 返回原型复核：原订单与会次不变 ==`);
+    const { ctx: ctxB, page: pageB } = await coldOpen(browser, url, 'long-archive', 143);
+    await waitStable(pageB, '#rp-view');
+    const protoBefore = await pageB.evaluate(() => window.workbench.prototype.state());
+    const roundListBefore = await pageB.evaluate(() => [...document.querySelectorAll('#rp-session option')].map(o => o.value));
+    const replayedSnapshot = await pageB.evaluate(() => JSON.stringify(window.workbench.replay.log()));
+
+    // 实际点击“改为上午”（回放里是旧按钮，可能再次改单）
+    await pageB.locator('#rp-act-morning').click();
+    await pageB.locator('#rp-confirm-yes').click();
+    await pageB.waitForTimeout(200);
+    const afterWriteProto = await pageB.evaluate(() => window.workbench.prototype.state());
+    const afterWriteOpts = await pageB.evaluate(() => [...document.querySelectorAll('#rp-session option')].map(o => o.value));
+    const blocked = await pageB.evaluate(() => [...document.querySelectorAll('#rp-log li')].map(li => ({
+      text: li.textContent, blocked: li.dataset.blocked })).filter(x => x.blocked));
+
+    // 返回原型复核订单
+    await pageB.locator('#rp-act-back').click();
+    await pageB.waitForTimeout(200);
+    const afterBack = await pageB.evaluate(() => window.workbench.prototype.state());
+    const actCount = await pageB.evaluate(() => window.workbench.prototype.actions().length);
+    const protoScene = await sceneText(pageB, '#proto-view');
+    await pageB.screenshot({ path: path.join(OUT_DIR, 'replay-write-blocked.png'), fullPage: true });
+
+    check('B1', JSON.stringify(afterWriteProto) === JSON.stringify(protoBefore),
+      `点击回放“改为上午”后原型订单不变（仍 ${afterWriteProto.model || '未选'}·${afterWriteProto.pref}）`);
+    check('B2', blocked.some(x => x.text.includes('只读拦截')), `回放写入被只读拦截并留痕：${blocked.map(x => x.text).join(' / ') || '无'}`);
+    check('B3', JSON.stringify(afterBack) === JSON.stringify(protoBefore), `返回原型复核后订单仍为 ${afterBack.model || '未选'}·${afterBack.pref}`);
+    check('B4', actCount === 0, `原型未因回放产生任何动作记录（${actCount} 条）`);
+    check('B5', JSON.stringify(roundListBefore) === JSON.stringify(afterWriteOpts), `会次列表未因回放写入而改变`);
+    check('B6', blocked.length > 0 && blocked.every(x => x.blocked === 'yes' && x.text.includes('未施加')),
+      `每次回放写入点击都被只读拦截（共 ${blocked.length} 次，均标注“未施加”）`);
+    check('B7', protoScene.includes('未选择型号') || protoScene.includes('M17'), `原型复核画面：${protoScene}`);
+    await ctxB.close();
+
+    // ---------------------------------------------------------------- C
+    console.log(`\n== C. 实际完成一轮新原型任务并回放，核对退出后无新增 ==`);
+    const { ctx: ctxC, page: pageC } = await coldOpen(browser, url, 'new-round', 0);
+    await pageC.evaluate(() => window.workbench.modes.setMode('prototype'));
+    const seq = [
+      ['act-entry'], ['act-accessory'], ['act-back'], ['act-m17'], ['act-evening'], ['act-done'],
+    ];
+    for (const [id] of seq) { await pageC.locator('#' + id).click(); }
+    // 另记主持提示 / 本人解释
+    await pageC.fill('#note-hint', '请确认送达偏好');
+    await pageC.fill('#note-explanation', '晚饭后才方便收，改到晚间');
+    await pageC.locator('#note-add').click();
+    // 某节点后退出
+    await pageC.locator('#act-exit').click();
+    const liveActions = await pageC.evaluate(() => window.workbench.prototype.actions());
+    const liveState = await pageC.evaluate(() => window.workbench.prototype.state());
+    const recFlag = await pageC.evaluate(() => window.workbench.prototype.recording());
+    const savedId = await pageC.evaluate(() => window.workbench.prototype.savedId());
+    const notes = await pageC.evaluate(() => window.workbench.prototype.notes());
+    const journal = await pageC.evaluate(() => [...document.querySelectorAll('#proto-journal li')].map(li => li.textContent));
+
+    // 退出后尝试再点（按钮应禁用，点击无效）
+    const disabledAfterExit = await pageC.evaluate(() => ({
+      entry: document.getElementById('act-entry').disabled,
+      evening: document.getElementById('act-evening').disabled,
+      note: document.getElementById('note-add').disabled,
+    }));
+    await pageC.evaluate(() => window.workbench.prototype.actions().length); // 只读
+    await pageC.waitForTimeout(100);
+
+    check('C1', recFlag === false, `退出后 recording=false`);
+    check('C2', liveActions.map(a => a[0]).join('>') === 'enter>error>back>model>order>done>exit',
+      `本轮动作序列 = ${liveActions.map(a => a[0]).join('>')}`);
+    check('C3', liveState.pref === '晚间' && liveState.model === 'M17' && liveState.view === '完成',
+      `末态 = 完成·M17·晚间`);
+    check('C4', disabledAfterExit.entry && disabledAfterExit.evening && disabledAfterExit.note,
+      `退出后操作按钮均禁用（动作/说明不再新增）`);
+    check('C5', notes.some(n => n.role === '主持') && notes.some(n => n.role === '本人') && notes.every(n => !liveActions.some(a => a[0] === n.role)),
+      `主持/本人说明另记（${notes.length} 条），不与动作混淆`);
+
+    // 回放刚记录的真实动作
+    await pageC.evaluate(() => window.workbench.modes.setMode('replay'));
+    const totalBeforeReplay = await pageC.evaluate(() => window.workbench.prototype.actions().length);
+    await pageC.evaluate(id => {
+      document.getElementById('rp-session').value = id;
+      document.getElementById('rp-session').dispatchEvent(new Event('change'));
+    }, savedId);
+    await pageC.waitForTimeout(300);
+    const rpTotal = await pageC.evaluate(() => document.getElementById('rp-meta').textContent);
+    // 逐动作核对真实记录
+    const steps = [];
+    for (let n = 1; n <= liveActions.length; n++) {
+      await pageC.evaluate(n => window.workbench.replay.jump(n), n);
+      await pageC.waitForTimeout(120);
+      steps.push({
+        n,
+        scene: (await pageC.locator('#rp-view').innerText()).replace(/\s+/g, ' ').trim(),
+        label: await pageC.locator('#rp-view h3').innerText(),
+        applied: (await pageC.evaluate(() => window.workbench.replay.log().at(-1).applied)),
+      });
+    }
+    const totalAfterReplay = await pageC.evaluate(() => window.workbench.prototype.actions().length);
+    const localBytes = await pageC.evaluate(() => window.workbench.replay.totalBytes());
+
+    check('C6', rpTotal.includes(savedId), `回放所选会次 = ${savedId}`);
+    check('C7', steps.length === liveActions.length && totalAfterReplay === totalBeforeReplay,
+      `回放真实动作 ${steps.length} 个，原型动作数保持 ${totalBeforeReplay}`);
+    check('C8', localBytes === 0, `回放本地新会次取得 0 字节（无整场下载）`);
+    check('C9', steps.at(-1).scene.includes('完成') && steps.at(-1).scene.includes('晚间'),
+      `回放末动作画面 = ${steps.at(-1).scene}`);
+    // 本轮只有 7 个动作（<检查点间隔 10），最近检查点恒为 0，故第 n 步应用 n 个动作。
+    const journalLabels = journal.map(j => j.split('→').pop().trim());
+    check('C10', steps.every((s, i) => s.applied === i + 1) &&
+      steps.every((s, i) => journalLabels[i] === s.label) && localBytes === 0,
+      `真实动作逐条还原：第 n 步应用 n 动作、画面与原型日志标签一致、0 字节下载`);
+    await pageC.screenshot({ path: path.join(OUT_DIR, 'new-round.png'), fullPage: true });
+    await ctxC.close();
+
+    // ---------------------------------------------------------------- 数据完整性
+    console.log(`\n== F. 回放数据完整性 ==`);
+    const idx = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist', 'replay-index.json'), 'utf8'));
+    const rebuilt = (() => {
+      let st = { model: idx.initial[0], pref: idx.initial[1], view: idx.initial[2] };
+      const labels = [];
+      for (const [kind, arg] of idx.actions) {
+        if (kind === 'model') { st = { model: arg, pref: '上午', view: '目录' }; }
+        else if (kind === 'order') { st = { ...st, pref: arg, view: '订单' }; }
+        else if (kind === 'done') { st = { ...st, view: '完成' }; }
+        else if (kind === 'enter' || kind === 'back') { st = { ...st, view: '目录' }; }
+        else if (kind === 'error') { st = { ...st, view: '配件' }; }
+        labels.push(stateLabel(st));
+      }
+      return labels;
+    })();
+    function stateLabel(s) {
+      const { model, pref, view } = s;
+      if (view === '完成') return `完成 · ${model} · ${pref}`;
+      if (view === '订单') return `订单 · ${model} · ${pref}`;
+      if (view === '配件') return `配件 · 保护套 · ${pref}`;
+      if (model === 'M17') return `目录 · ${model} · ${pref}`;
+      if (model) return `浏览 · ${model} · ${pref}`;
+      return '目录 · 上午';
+    }
+    const shaFull = s => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+    check('F1', idx.total === 180 && idx.actions.length === 180, `长会次 180 动作`);
+    check('F2', shaFull(rebuilt.join('\n')) === idx.integrity.sha256,
+      `索引完整性 SHA-256 匹配：还原全部 ${rebuilt.length} 动作，第 142/143/144 = ${rebuilt[141]} / ${rebuilt[142]} / ${rebuilt[143]}`);
+    check('F3', idx.checkpoints['140'] && idx.checkpoints['150'], `检查点覆盖 140 / 150`);
   } finally {
     await browser.close();
-    server.kill();
+    child.kill();
   }
 
-  const failed = checks.filter(c => !c.pass);
-  const report = { when: new Date().toISOString(), peakBytes: peak, peakLimit: PEAK_LIMIT, checks, failed: failed.length };
+  // 汇总
+  const passed = results.filter(r => r.ok).length;
+  console.log(`\n合计 ${passed}/${results.length} 项通过`);
+  const report = {
+    generatedAt: new Date().toISOString(),
+    limitBytes: LIMIT,
+    points: results,
+  };
+  fs.writeFileSync(path.join(ROOT, 'tests', 'verify-output.txt'),
+    results.map(r => `${r.ok ? 'PASS' : 'FAIL'} ${r.id} — ${r.detail}`).join('\n') + `\n\n合计 ${passed}/${results.length}\n`);
   fs.writeFileSync(path.join(ROOT, 'tests', 'results.json'), JSON.stringify(report, null, 2));
-  console.log(`\n结果: ${checks.length - failed.length}/${checks.length} 通过, 峰值 ${peak} 字节 (${(peak / KIB).toFixed(1)} KiB)`);
-  process.exit(failed.length ? 1 : 0);
-}
-
-main().catch(e => { console.error('实测脚本异常:', e); process.exit(2); });
+  process.exit(passed === results.length ? 0 : 1);
+})().catch(err => { console.error(err); process.exit(2); });

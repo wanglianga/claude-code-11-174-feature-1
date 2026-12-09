@@ -1,5 +1,4 @@
 .git
-_fixture
 tests
+tools
 *.md
-docker-compose.yml

@@ -1,110 +1,98 @@
-from contextlib import contextmanager
-from http.cookies import SimpleCookie
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+"""访谈工作台样例服务器（仅依赖 Python 标准库）。
+
+以 `dist/` 目录为站点根，提供：
+  * 静态文件（index.html / app.js / 紧凑回放索引 / 会次元数据）；
+  * 可选的“画面稳定”响应延迟（lab.json 的 settleMs，毫秒），用于模拟真实网络；
+  * HTTP 响应日志（`LAB_LOG=1` 时打印到 stderr），便于实测脚本核对取得的资料字节。
+
+启动：
+  python3 lab.py            # 127.0.0.1 + 随机端口，打印访问地址
+  LAB_PORT=8000 python3 lab.py
+  LAB_HOST=0.0.0.0 LAB_PORT=8000 python3 lab.py   # 容器内使用
+
+未启动服务器时也可直接用任意静态服务器托管 dist/，页面只需相对路径资源。
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
-from pathlib import Path
-from secrets import token_urlsafe
+import os
 import sys
-from threading import Event, Lock, Thread
-from time import sleep
-from urllib.parse import urlsplit
+from contextlib import contextmanager
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
 
-
-ROLES = {'alpha': ('R17', True), 'beta': ('R28', True), 'alpha-reader': ('R17', False)}
-FILES = {'/notes.txt': ('R17', 'notes.txt', .46), '/r28.txt': ('R28', 'r28.txt', .08)}
+HERE = Path(__file__).resolve().parent
 
 
 @contextmanager
-def hosting(root, host='127.0.0.1', port=0):
+def hosting(root, host="127.0.0.1", port=0):
     root = Path(root).resolve()
-    payloads = {name: (root / name).read_bytes() for _, name, _ in FILES.values()}
-    sessions = {}
-    withdrawn = set()
-    lock = Lock()
+    # 可选“画面稳定”延迟：lab.json 的 settleMs（毫秒）按路径配置
+    settle = {}
+    config = root / "lab.json"
+    if config.exists():
+        try:
+            settle = json.loads(config.read_text(encoding="utf-8")).get("settleMs") or {}
+        except (ValueError, OSError):
+            settle = {}
+
+    log_enabled = os.environ.get("LAB_LOG") == "1"
 
     class Handler(SimpleHTTPRequestHandler):
-        def __init__(self, *args):
-            super().__init__(*args, directory=str(root))
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(root), **kwargs)
 
-        def log_message(self, *args):
+        def log_message(self, fmt, *args):  # 静默默认日志
             pass
 
-        def reply(self, status, body=b'', mime='application/json', cookie=None, delay=0):
-            self.send_response(status)
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Type', mime)
-            self.send_header('Content-Length', str(len(body)))
-            if cookie:
-                self.send_header('Set-Cookie', cookie)
-            self.end_headers()
-            if delay:
-                self.wfile.flush()
-                sleep(delay)
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-
-        def role(self):
-            cookie = SimpleCookie(self.headers.get('Cookie', '')).get('interview_session')
-            return sessions.get(cookie.value) if cookie else None
-
-        def do_POST(self):
-            path = urlsplit(self.path).path
-            if path == '/sample-session':
-                try:
-                    choice = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))['role']
-                    role = ROLES[choice]
-                except (ValueError, KeyError, TypeError):
-                    self.reply(400)
-                    return
-                with lock:
-                    token = token_urlsafe(24)
-                    sessions[token] = role
-                cookie = f'interview_session={token}; Path=/; HttpOnly; SameSite=Strict'
-                self.reply(200, b'{}', cookie=cookie)
-            elif path == '/withdraw':
-                with lock:
-                    permitted = self.role() == ('R17', True)
-                    if permitted:
-                        withdrawn.add('R17')
-                self.reply(200 if permitted else 403, b'{}')
-            else:
-                self.reply(404)
-
         def do_GET(self):
-            path = urlsplit(self.path).path
-            if path in FILES:
-                person, name, delay = FILES[path]
-                with lock:
-                    permitted = self.role() == (person, True) and person not in withdrawn
-                if permitted:
-                    self.reply(200, payloads[name], 'text/plain', delay=delay)
-                else:
-                    self.reply(403)
-            elif path in ('/', '/index.html', '/app.js'):
+            path = self.path.split("?", 1)[0]
+            delay = settle.get(path, 0) / 1000 if settle else 0
+            try:
+                if delay:
+                    import time
+
+                    time.sleep(delay)
                 super().do_GET()
-            else:
-                self.reply(404)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                return
+            finally:
+                if log_enabled:
+                    print(f"GET {path}", file=sys.stderr, flush=True)
 
-        def do_HEAD(self):
-            path = urlsplit(self.path).path
-            self.reply(405 if path in FILES else 404)
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
 
-    with ThreadingHTTPServer((host, port), Handler) as server:
+    with ThreadingHTTPServer((host, int(port)), Handler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f'http://127.0.0.1:{server.server_port}'
+            yield f"http://{host}:{server.server_port}"
         finally:
             server.shutdown()
             thread.join()
 
 
-if __name__ == '__main__':
-    import os
-    with hosting(sys.argv[1] if len(sys.argv) > 1 else 'dist',
-                 os.environ.get('LAB_HOST', '127.0.0.1'),
-                 int(os.environ.get('LAB_PORT', '0'))) as url:
+def main() -> None:
+    parser = argparse.ArgumentParser(description="访谈工作台样例服务器")
+    parser.add_argument("site", nargs="?", default="dist", help="站点根目录（默认 dist）")
+    parser.add_argument("--host", default=os.environ.get("LAB_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("LAB_PORT", "0")))
+    args = parser.parse_args()
+    with hosting(args.site, args.host, args.port) as url:
         print(url, flush=True)
-        Event().wait()
+        try:
+            while True:
+                import time
+
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

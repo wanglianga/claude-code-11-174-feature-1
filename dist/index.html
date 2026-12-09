@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>访谈工作台 · 原型与只读回放</title>
+<style>
+  :root{--ink:#182536;--muted:#5a6b80;--line:#a4b3c6;--bg:#f4f7fa;--pw:#eef3f9;--ac:#1f5fbf;--ok:#177245;--warn:#8a4b00;--bad:#a11d1d}
+  *{box-sizing:border-box}
+  body{font:15px/1.5 system-ui,sans-serif;margin:0;color:var(--ink);background:var(--bg)}
+  header{position:sticky;top:0;z-index:10;background:#fff;border-bottom:1px solid var(--line);padding:10px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  header h1{font-size:17px;margin:0}
+  header .tag{font-size:12px;color:var(--muted)}
+  main{max-width:1180px;margin:16px auto 48px;padding:0 16px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+  section,aside{background:#fff;border:1px solid var(--line);border-radius:6px;padding:12px 14px}
+  section h2,aside h2{font-size:15px;margin:0 0 8px}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .row label{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}
+  button,select,input{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:4px;background:#fff}
+  button{cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:var(--ac);border-color:var(--ac);color:#fff}
+  button.warn{background:#fdf3e8;border-color:#d9a46a;color:#6b3a00}
+  button.ghost{background:#f6f8fb}
+  .tabs{display:flex;gap:6px;margin-bottom:10px}
+  .tabs button[aria-selected=true]{background:var(--ac);border-color:var(--ac);color:#fff}
+  .grid{display:grid;gap:16px}
+  @media (min-width:980px){.grid{grid-template-columns:1.35fr 1fr}}
+  .view{background:var(--pw);border:1px solid var(--line);border-radius:6px;padding:14px;min-height:150px}
+  .view h3{margin:0 0 6px;font-size:20px}
+  .view .line{margin:4px 0;color:var(--ink)}
+  .view .line.mut{color:var(--muted)}
+  .badge{display:inline-block;font-size:12px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);margin-right:4px;background:#fff}
+  .badge.on{background:#e8f6ee;border-color:#8fc8a6;color:var(--ok)}
+  .badge.off{background:#f3f4f6;color:#666}
+  .badge.rec{background:#fdecec;border-color:#e3a0a0;color:var(--bad)}
+  ul.list{margin:6px 0 0;padding-left:20px}
+  ul.list:empty::after{content:"（暂无）";color:var(--muted)}
+  .stat{font-variant-numeric:tabular-nums}
+  .ro{outline:2px dashed #c58b1b;outline-offset:3px}
+  .note{font-size:12px;color:var(--muted)}
+  .confirm{display:flex;gap:8px;align-items:center;margin-top:8px;padding:8px;border:1px solid #d9a46a;background:#fffaf3;border-radius:4px}
+  .confirm[hidden]{display:none}
+  [hidden]{display:none!important}
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left;vertical-align:top}
+  th{background:#eef3f9;font-weight:600}
+  .kv{font-variant-numeric:tabular-nums}
+  .pill{display:inline-block;padding:1px 8px;border-radius:10px;background:#eef3f9;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>访谈工作台 · 原型与只读回放</h1>
+  <span class="tag">所有订单与资料均为虚构</span>
+</header>
+
+<main>
+  <section aria-labelledby="h-mode">
+    <h2 id="h-mode">模式</h2>
+    <div class="tabs" role="tablist">
+      <button id="tab-prototype" role="tab" aria-selected="true">本地产品原型（可操作）</button>
+      <button id="tab-replay" role="tab" aria-selected="false">只读回放（不可写）</button>
+    </div>
+    <p class="note" id="mode-note">原型里做一轮任务会记为独立会次；回放只读，绝不修改虚构订单或会次历史。</p>
+  </section>
+
+  <section id="panel-prototype" aria-labelledby="h-proto">
+    <h2 id="h-proto">本地产品原型 · 本轮会次 <span class="pill" id="sess-state">采集中</span></h2>
+    <div class="row">
+      <button id="act-entry" class="primary">进入产品目录</button>
+      <button id="act-accessory">配件页</button>
+      <button id="act-back">返回目录</button>
+      <button id="act-m17">选择 M17</button>
+      <button id="act-morning">订单改为上午</button>
+      <button id="act-evening">订单改为晚间</button>
+      <button id="act-done">确认完成</button>
+      <button id="act-exit" class="warn">退出采集</button>
+    </div>
+    <div class="grid" style="margin-top:12px">
+      <div>
+        <div class="view" id="proto-view" aria-label="原型画面"></div>
+        <p class="note" id="proto-order"></p>
+      </div>
+      <div>
+        <h3 style="font-size:14px;margin:0 0 4px">会次动作（本轮）</h3>
+        <p class="note" id="proto-count"></p>
+        <ul class="list" id="proto-journal"></ul>
+      </div>
+    </div>
+    <div class="grid" style="margin-top:12px">
+      <div>
+        <h3 style="font-size:14px;margin:0 0 4px">主持提示 / 参与者本人解释（另记）</h3>
+        <div class="row">
+          <input id="note-hint" placeholder="主持提示" aria-label="主持提示" style="flex:1 1 180px">
+          <input id="note-explanation" placeholder="参与者本人解释" aria-label="本人解释" style="flex:1 1 180px">
+          <button id="note-add">记为说明</button>
+        </div>
+        <ul class="list" id="proto-notes"></ul>
+      </div>
+      <div>
+        <h3 style="font-size:14px;margin:0 0 4px">本次会次</h3>
+        <p class="note" id="proto-sess-info"></p>
+        <button id="proto-summary">保存本轮会次（可回放）</button>
+        <p class="note">退出采集后停止新增动作与说明，并自动保存为本轮会次。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-replay" aria-labelledby="h-replay" hidden>
+    <h2 id="h-replay">只读回放 <span class="pill">不可写</span></h2>
+    <div class="row">
+      <label>会次 <select id="rp-session"></select></label>
+      <label>跳转动作 <input id="rp-step" type="number" min="0" step="1" style="width:110px"></label>
+      <button id="rp-jump">跳转</button>
+      <button id="rp-prev" class="ghost">上一动作</button>
+      <button id="rp-next" class="ghost">下一动作</button>
+      <button id="rp-random" class="ghost">随机后段</button>
+    </div>
+    <div class="grid" style="margin-top:12px">
+      <div>
+        <div class="view ro" id="rp-view" aria-label="回放画面"></div>
+        <p class="note" id="rp-meta"></p>
+      </div>
+      <div>
+        <h3 style="font-size:14px;margin:0 0 4px">回放中实际点击（必须再次确认）</h3>
+        <div class="row">
+          <button id="rp-act-morning" class="warn">改为上午</button>
+          <button id="rp-act-evening" class="warn">改为晚间</button>
+          <button id="rp-act-done" class="warn">确认完成</button>
+          <button id="rp-act-back" class="warn">返回原型复核</button>
+        </div>
+        <div class="confirm" id="rp-confirm" hidden>
+          <span class="note" id="rp-confirm-text"></span>
+          <button id="rp-confirm-yes">确认施加</button>
+          <button id="rp-confirm-no" class="ghost">取消</button>
+        </div>
+        <h3 style="font-size:14px;margin:12px 0 4px">回放日志（实测口径）</h3>
+        <ul class="list" id="rp-log"></ul>
+        <table style="margin-top:8px"><thead><tr><th>画面</th><th>取得资料(B)</th><th>累计(B)</th><th>应用动作数</th></tr></thead><tbody id="rp-budget"></tbody></table>
+      </div>
+    </div>
+    <div style="margin-top:12px">
+      <h3 style="font-size:14px;margin:0 0 4px">会次内说明（主持提示 / 本人解释，只读显示）</h3>
+      <ul class="list" id="rp-notes"></ul>
+    </div>
+  </section>
+</main>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

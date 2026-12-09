@@ -1,5 +1,12 @@
-// 对照实测：复现附件原始发布版（tests/original）的两个缺陷。
-// 仅用于证明问题来源，不作为交付验收。运行：node tests/repro-orig.mjs
+// 对照实测：复现附件原始回放页（tests/original）的两个缺陷。
+// 仅用于定位问题来源，不作为交付验收。运行：node tests/repro-orig.mjs
+//
+// 原始页为 `tests/original/` 里的 index.html + app.js（附件 dist 原样留存）。
+// 脚本临时组装站点目录（原页 + 原 session.json），用 Chromium 冷开并跳转。
+//
+// 缺陷 1：打开单个时点即 fetch 整个 /session.json（180 × 20 800 B 重复界面数据）。
+// 缺陷 2：回放中点击“回放中改为上午”会直接调用 setPreference 修改订单并记录。
+
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -8,78 +15,96 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SRC = process.env.APP_DIR ? path.resolve(process.env.APP_DIR) : path.join(ROOT, 'tests', 'original');
-// 组装运行目录：旧版页面 + 数据文件（数据文件与修复版一致，取自 dist/）
-const APP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-release-'));
-for (const f of fs.readdirSync(SRC)) fs.copyFileSync(path.join(SRC, f), path.join(APP_DIR, f));
-for (const f of ['notes.txt', 'r28.txt'])
-  if (!fs.existsSync(path.join(APP_DIR, f))) fs.copyFileSync(path.join(ROOT, 'dist', f), path.join(APP_DIR, f));
+const ORIG = path.join(ROOT, 'tests', 'original');
 const require = createRequire(import.meta.url);
 let chromium;
 try { chromium = require('playwright').chromium; }
 catch { chromium = require('/opt/node-22/lib/node_modules/playwright').chromium; }
+
 const PYTHON = fs.existsSync('/opt/python-3.12/bin/python3') ? '/opt/python-3.12/bin/python3' : 'python3';
-const KIB = 1024;
 
-async function main() {
-  const server = spawn(PYTHON, ['lab.py', APP_DIR], { cwd: ROOT, env: { ...process.env, LAB_HOST: '127.0.0.1', LAB_PORT: '0' } });
-  const url = await new Promise((res, rej) => {
-    let buf = '';
-    server.stdout.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) res(buf.slice(0, i).trim()); });
-    server.on('exit', c => rej(new Error('server exited ' + c)));
+// 组装临时站点：原始页 + 原始数据（fixture 的 session.json 留存于 tests/original/data 或 tools）
+const SITE = fs.mkdtempSync(path.join(os.tmpdir(), 'orig-replay-'));
+fs.mkdirSync(path.join(SITE, 'dist'), { recursive: true });
+for (const f of ['index.html', 'app.js', 'lab.json']) fs.copyFileSync(path.join(ORIG, f), path.join(SITE, 'dist', f));
+const dataSrc = path.join(ROOT, 'tools', 'session.json');
+fs.copyFileSync(dataSrc, path.join(SITE, 'dist', 'session.json'));
+fs.writeFileSync(path.join(SITE, 'dist', 'lab.json'), JSON.stringify({ delay_ms: {} }));
+
+function startServer() {
+  const port = 9000 + Math.floor(Math.random() * 500);
+  const child = spawn(PYTHON, [path.join(ROOT, 'lab.py'), path.join(SITE, 'dist')], {
+    env: { ...process.env, LAB_PORT: String(port), LAB_HOST: '127.0.0.1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  console.log(`对照对象: ${SRC}（运行目录 ${APP_DIR}）@ ${url}`);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('server start timeout')), 5000);
+    child.stdout.on('data', buf => {
+      const m = String(buf).match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (m) { clearTimeout(timer); resolve({ url: m[0], child }); }
+    });
+  });
+}
 
+async function transferred(page) {
+  return page.evaluate(() => {
+    const nav = performance.getEntriesByType('navigation')[0];
+    const res = performance.getEntriesByType('resource');
+    const size = e => (e.transferSize > 0 ? e.transferSize : e.encodedBodySize || 0);
+    let total = nav ? size(nav) : 0;
+    for (const e of res) if (e.name.startsWith(location.origin)) total += size(e);
+    return total;
+  });
+}
+
+(async () => {
+  const { url, child } = await startServer();
   const browser = await chromium.launch();
-  const ctx = await browser.newContext({ acceptDownloads: true });
-  await ctx.addInitScript(() => {
-    const live = new Map();
-    const oc = URL.createObjectURL.bind(URL), orv = URL.revokeObjectURL.bind(URL);
-    URL.createObjectURL = b => { const u = oc(b); live.set(u, b.size); return u; };
-    URL.revokeObjectURL = u => { live.delete(u); return orv(u); };
-    window.__live = live;
-  });
-  const page = await ctx.newPage();
-  const liveBytes = () => page.evaluate(() => [...window.__live.values()].reduce((a, b) => a + b, 0));
-  let downloads = 0;
-  page.on('download', () => downloads++);
-
+  const KIB = 1024;
   try {
-    await page.goto(url);
-    await page.waitForSelector('#project[data-ready="yes"]');
-
-    // 缺陷 1：连续「打开 → 下载 → 关闭」三轮
-    for (let i = 1; i <= 3; i++) {
-      await page.click('#open');
-      await Promise.all([page.waitForEvent('download'), page.click('#make')]);
-      await page.click('#close');
-      console.log(`第 ${i} 轮 下载+关窗 后, 存活下载对象合计 ${await liveBytes()} 字节 (${(await liveBytes()) / KIB} KiB)`);
+    // ---- 缺陷 1：冷开 + 跳 142，单次取得的字节
+    const ctx = await browser.newContext();
+    const page = await ctx.newPage();
+    await page.goto(url + '/');
+    await page.fill('#step', '142');
+    await page.click('#old');          // 加载旧会次
+    await page.click('#jump');         // 跳转
+    await page.waitForTimeout(600);
+    const oneShot = await transferred(page);
+    console.log(`缺陷 1 单次跳转取得 ${oneShot} B (${(oneShot / KIB).toFixed(1)} KiB) ` +
+      `= 整场 session.json（${fs.statSync(path.join(SITE, 'dist', 'session.json')).size} B）`);
+    // 冷开三次分别跳 142/143/144 的合计
+    let sum = 0;
+    for (const n of [142, 143, 144]) {
+      const c = await browser.newContext();
+      const p = await c.newPage();
+      await p.goto(url + '/');
+      await p.fill('#step', String(n));
+      await p.click('#old');
+      await p.click('#jump');
+      await p.waitForTimeout(500);
+      sum += await transferred(p);
+      await c.close();
     }
-    const leaked = await liveBytes();
-    console.log(`缺陷 1 [${leaked > 650 * KIB ? '复现' : '未复现'}] 关窗三轮后仍存活 ${leaked} 字节 (${(leaked / KIB).toFixed(1)} KiB) — 超过 650 KiB 上限`);
+    console.log(`缺陷 1 三次冷开(142/143/144)合计取得 ${sum} B (${(sum / KIB).toFixed(1)} KiB)，` +
+      `超过 140 KiB 上限 ${sum > 140 * KIB ? '是' : '否'}（上限 ${140 * KIB} B）`);
 
-    // 缺陷 2：准备期间撤回，旧响应到达后仍成交；再打开还能继续下载
-    await page.click('#open');
-    const before = downloads;
-    await Promise.all([
-      page.waitForRequest(r => r.url().endsWith('/notes.txt')),
-      page.click('#make'),
-    ]);
-    await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/withdraw')),
-      page.click('#revoke'),
-    ]);
-    await page.waitForTimeout(1200); // 等旧响应（0.46s 延迟）落地
-    console.log(`缺陷 2a [${downloads > before ? '复现' : '未复现'}] 撤回后旧响应仍生成下载: 新增下载 ${downloads - before} 次, 存活 ${await liveBytes()} 字节`);
-    await page.click('#close');
-    await page.click('#open');
-    const before2 = downloads;
-    await page.click('#make');
-    await page.waitForTimeout(1200);
-    console.log(`缺陷 2b [${downloads > before2 ? '复现' : '未复现'}] 撤回后再打开导出窗点击, 新增下载 ${downloads - before2} 次, 存活 ${await liveBytes()} 字节`);
+    // ---- 缺陷 2：回放中点击“改为上午”直接改单
+    await page.click('#replay-write');
+    await page.waitForTimeout(150);
+    const afterWrite = await page.evaluate(() => ({
+      order: document.getElementById('order').textContent,
+      count: document.getElementById('replay-count').textContent,
+      journal: [...document.querySelectorAll('#journal li')].map(li => li.textContent),
+    }));
+    console.log(`缺陷 2 回放中点击“改为上午”后：订单=${afterWrite.order}，` +
+      `回放计数=${afterWrite.count}，新增日志=${afterWrite.journal.slice(-2).join(' | ')}`);
+    const mutated = afterWrite.journal.some(t => t.startsWith('偏好'));
+    console.log(`缺陷 2 回放写入实际改动订单：${mutated ? '是（复现）' : '否'}`);
+    await ctx.close();
   } finally {
     await browser.close();
-    server.kill();
+    child.kill();
+    fs.rmSync(SITE, { recursive: true, force: true });
   }
-}
-main().catch(e => { console.error('对照脚本异常:', e); process.exit(2); });
+})().catch(e => { console.error(e); process.exit(1); });
